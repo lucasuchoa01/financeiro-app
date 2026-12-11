@@ -2137,6 +2137,12 @@ type TradingAccount = {
   kind: 'propria' | 'prop'
   stage: string
   tradingStyle?: 'Day Trade' | 'Swing Trade' | ''
+  accountSizeUsd?: number
+  phase1TargetPct?: number
+  phase2TargetPct?: number
+  maxOverallDrawdownPct?: number
+  maxDailyDrawdownPct?: number
+  evaluationStartBalanceUsd?: number
   balanceUsd: number
   monthlyStartBalanceUsd?: number
   monthlyResultUsd: number
@@ -2188,6 +2194,18 @@ const getNominalAccountSize = (name: string): number => {
   if (matchK) return Number(matchK[1]) * 1000
   const matchFull = normalized.match(/(?:^|\D)(100000|200000)(?:\D|$)/)
   return matchFull ? Number(matchFull[1]) : 0
+}
+
+const getEvaluationMetrics = (account: TradingAccount) => {
+  const nominal = account.accountSizeUsd || getNominalAccountSize(account.name)
+  const targetPct = account.stage === 'Fase 2' ? (account.phase2TargetPct ?? 5) : (account.phase1TargetPct ?? 10)
+  const start = account.evaluationStartBalanceUsd || nominal
+  const targetUsd = nominal * targetPct / 100
+  const profit = (account.balanceUsd || 0) - start
+  const progress = targetUsd > 0 ? Math.max(0, Math.min(100, profit / targetUsd * 100)) : 0
+  const maxDdUsd = nominal * (account.maxOverallDrawdownPct ?? 10) / 100
+  const drawdownUsed = Math.max(0, start - (account.balanceUsd || 0))
+  return { nominal, targetPct, targetUsd, profit, progress, drawdownRemaining:Math.max(0, maxDdUsd - drawdownUsed) }
 }
 
 function TradingScreen({ uid }: { uid: string }) {
@@ -2291,7 +2309,7 @@ function TradingScreen({ uid }: { uid: string }) {
 
   const promoteToFunded = async (account: TradingAccount) => {
     if (account.kind !== 'prop' || account.stage !== 'Fase 2') return
-    const nominalSize = getNominalAccountSize(account.name)
+    const nominalSize = account.accountSizeUsd || getNominalAccountSize(account.name)
     if (!nominalSize) {
       setMessage(`Não consegui identificar o capital nominal em "${account.name}". Inclua 100k, 200k, 100000 ou 200000 no nome da conta.`)
       return
@@ -2369,7 +2387,8 @@ function TradingScreen({ uid }: { uid: string }) {
     const name = newName.trim()
     if (!name) { setMessage('Informe o nome da conta.'); return }
     const key = `${name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')}-${Date.now().toString(36)}`
-    const account: TradingAccount = { key, name, kind:newKind, stage:newKind === 'prop' ? newStage : 'Capital próprio', tradingStyle:newKind === 'propria' ? newTradingStyle : '', balanceUsd:0, monthlyStartBalanceUsd:0, monthlyResultUsd:0, order:accounts.length }
+    const nominalSize = newKind === 'prop' ? getNominalAccountSize(name) : 0
+    const account: TradingAccount = { key, name, kind:newKind, stage:newKind === 'prop' ? newStage : 'Capital próprio', tradingStyle:newKind === 'propria' ? newTradingStyle : '', accountSizeUsd:nominalSize || undefined, phase1TargetPct:10, phase2TargetPct:5, maxOverallDrawdownPct:10, maxDailyDrawdownPct:5, evaluationStartBalanceUsd:nominalSize || 0, balanceUsd:nominalSize || 0, monthlyStartBalanceUsd:nominalSize || 0, monthlyResultUsd:0, order:accounts.length }
     setSaving(true); setMessage('')
     try {
       await setDoc(doc(db, 'users', uid, 'tradingAccounts', key), account)
@@ -2490,6 +2509,16 @@ function TradingScreen({ uid }: { uid: string }) {
             </div>
             {account.kind === 'prop' ? <span style={{ fontSize:10, color:stageColor(account.stage), background:`${stageColor(account.stage)}12`, border:`1px solid ${stageColor(account.stage)}55`, padding:'4px 7px', borderRadius:20, whiteSpace:'nowrap', marginTop:1 }}>{account.stage}</span> : account.tradingStyle ? <span style={{ fontSize:10, color:account.tradingStyle === 'Day Trade' ? '#4E9EFF' : '#B69CFF', background:account.tradingStyle === 'Day Trade' ? 'rgba(78,158,255,0.08)' : 'rgba(182,156,255,0.08)', border:`1px solid ${account.tradingStyle === 'Day Trade' ? 'rgba(78,158,255,0.4)' : 'rgba(182,156,255,0.4)'}`, padding:'4px 7px', borderRadius:20, whiteSpace:'nowrap', marginTop:1 }}>{account.tradingStyle}</span> : null}
           </div>
+          {!isEditing && account.kind === 'prop' && account.stage !== 'Funded' && (account.accountSizeUsd || getNominalAccountSize(account.name)) > 0 && account.balanceUsd > 0 && (() => {
+            const metrics = getEvaluationMetrics(account)
+            return <div style={{ marginTop:11, padding:10, borderRadius:9, background:'rgba(78,158,255,0.055)', border:'1px solid rgba(78,158,255,0.14)' }}>
+              <div style={{ display:'flex', justifyContent:'space-between', gap:8, alignItems:'center' }}><span style={{ fontSize:11, color:'rgba(255,255,255,0.65)' }}>Progresso da {account.stage}</span><strong style={{ fontSize:12, color:'#00E5A0' }}>{metrics.progress.toFixed(0)}%</strong></div>
+              <div style={{ height:6, background:'rgba(255,255,255,0.09)', borderRadius:10, overflow:'hidden', marginTop:7 }}><div style={{ height:'100%', width:`${metrics.progress}%`, background:'#00B88A', borderRadius:10 }} /></div>
+              <div style={{ display:'flex', justifyContent:'space-between', gap:8, marginTop:7, fontSize:10, color:'rgba(255,255,255,0.55)' }}><span>Resultado: {tradingMoney(metrics.profit)}</span><span>Meta: {tradingMoney(metrics.targetUsd)} ({metrics.targetPct}%)</span></div>
+              <div style={{ display:'flex', justifyContent:'space-between', gap:8, marginTop:5, fontSize:10, color:'rgba(255,255,255,0.55)' }}><span>DD geral restante</span><strong style={{ color:metrics.drawdownRemaining > 0 ? '#FFB454' : '#FF6B6B' }}>{tradingMoney(metrics.drawdownRemaining)}</strong></div>
+              <div style={{ fontSize:9, color:'rgba(255,255,255,0.38)', marginTop:4 }}>Limite diário configurado: {account.maxDailyDrawdownPct ?? 5}% · Não há controle de dias mínimos.</div>
+            </div>
+          })()}
           {!isEditing ? <>
             <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:6, marginTop:8 }}>
               <div style={{ background:'#1C1D25', padding:'8px 9px', borderRadius:8 }}><div style={S.muted}>Saldo atual</div><div style={{ fontSize:15, fontWeight:700, marginTop:3 }}>{tradingMoney(shownAccount.balanceUsd)}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>Saldo inicial: {tradingMoney(account.kind === 'propria' ? getOpeningBalance(account.key, month, shownAccount.monthlyStartBalanceUsd ?? 0) : (shownAccount.monthlyStartBalanceUsd ?? 0))}</div></div>
@@ -2527,6 +2556,13 @@ function TradingScreen({ uid }: { uid: string }) {
             <label style={{ display:'block', marginBottom:10 }}><div style={{ fontSize:11, color:'rgba(255,255,255,0.55)', marginBottom:5 }}>Saldo inicial do mês (USD)</div><input style={S.input} type="number" step="0.01" value={draft?.monthlyStartBalanceUsd ?? 0} onChange={e => setDraft(prev => prev ? { ...prev, monthlyStartBalanceUsd:tradingNumber(e.target.value), monthlyResultUsd:calculateAccountResult(prev, month, prev.balanceUsd || 0, tradingNumber(e.target.value)) } : prev)} /></label>
             <label style={{ display:'block', marginBottom:10 }}><div style={{ fontSize:11, color:'rgba(255,255,255,0.55)', marginBottom:5 }}>Saldo atual (USD)</div><input style={S.input} type="number" step="0.01" value={draft?.balanceUsd ?? 0} onChange={e => setDraft(prev => prev ? { ...prev, balanceUsd:tradingNumber(e.target.value), monthlyResultUsd:calculateAccountResult(prev, month, tradingNumber(e.target.value), prev.monthlyStartBalanceUsd || 0) } : prev)} /></label>
             <div style={{ background:'#1C1D25', padding:10, borderRadius:8, marginBottom:12 }}><div style={S.muted}>Resultado automático do mês</div><div style={{ fontSize:16, fontWeight:700, marginTop:3, color:(draft ? calculateAccountResult(draft, month, draft.balanceUsd ?? 0, draft.monthlyStartBalanceUsd ?? 0) : 0) >= 0 ? '#00E5A0' : '#FF6B6B' }}>{(draft ? calculateAccountResult(draft, month, draft.balanceUsd ?? 0, draft.monthlyStartBalanceUsd ?? 0) : 0) >= 0 ? '+' : ''}{tradingMoney(draft ? calculateAccountResult(draft, month, draft.balanceUsd ?? 0, draft.monthlyStartBalanceUsd ?? 0) : 0)}</div><div style={{ ...S.muted, fontSize:10, marginTop:4 }}>Saldo atual ajustado por depósitos e retiradas do mês ({tradingMonth(month)}).</div></div>
+            {account.kind === 'prop' && <div style={{ background:'#1C1D25', borderRadius:9, padding:10, marginBottom:12 }}>
+              <div style={{ fontSize:11, fontWeight:700, marginBottom:9 }}>Regras da avaliação</div>
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
+                {([['Capital nominal (USD)','accountSizeUsd',account.accountSizeUsd || getNominalAccountSize(account.name) || 0],['Meta Fase 1 (%)','phase1TargetPct',account.phase1TargetPct ?? 10],['Meta Fase 2 (%)','phase2TargetPct',account.phase2TargetPct ?? 5],['Drawdown geral (%)','maxOverallDrawdownPct',account.maxOverallDrawdownPct ?? 10],['Drawdown diário (%)','maxDailyDrawdownPct',account.maxDailyDrawdownPct ?? 5],['Saldo inicial avaliação (USD)','evaluationStartBalanceUsd',account.evaluationStartBalanceUsd || account.accountSizeUsd || getNominalAccountSize(account.name) || 0]] as const).map(([label,key,value]) => <label key={key}><div style={{ fontSize:9, color:'rgba(255,255,255,0.5)', marginBottom:4 }}>{label}</div><input style={S.input} type="number" min="0" step="0.01" value={draft?.[key] ?? value} onChange={e => setDraft(prev => prev ? { ...prev, [key]:tradingNumber(e.target.value) } : prev)} /></label>)}
+              </div>
+              <div style={{ fontSize:9, color:'rgba(255,255,255,0.38)', marginTop:7 }}>Percentuais editáveis: configure conforme o plano e a versão das regras da mesa. Dias mínimos não serão acompanhados.</div>
+            </div>}
             {account.kind === 'prop' && <label style={{ display:'block', marginBottom:12 }}><div style={{ fontSize:11, color:'rgba(255,255,255,0.55)', marginBottom:5 }}>Status da conta</div><select style={S.input} value={draft?.stage ?? 'Fase 1'} onChange={e => setDraft(prev => prev ? { ...prev, stage:e.target.value } : prev)}><option value="Fase 1">Fase 1</option><option value="Fase 2">Fase 2</option><option value="Funded">Funded</option></select></label>}
             {account.kind === 'propria' && <label style={{ display:'block', marginBottom:12 }}><div style={{ fontSize:11, color:'rgba(255,255,255,0.55)', marginBottom:5 }}>Estilo de trading</div><select style={S.input} value={draft?.tradingStyle ?? ''} onChange={e => setDraft(prev => prev ? { ...prev, tradingStyle:e.target.value as TradingAccount['tradingStyle'] } : prev)}><option value="">Sem tag</option><option value="Day Trade">Day Trade</option><option value="Swing Trade">Swing Trade</option></select></label>}
             <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}><button style={{ ...S.btn, opacity:saving ? 0.6 : 1 }} onClick={saveAccount} disabled={saving}>{saving ? 'Salvando...' : 'Salvar'}</button><button style={{ ...S.btnGhost, marginTop:0 }} onClick={() => { setEditingKey(null); setDraft(null) }}>Cancelar</button></div>
