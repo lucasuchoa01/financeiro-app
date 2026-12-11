@@ -2376,12 +2376,12 @@ function TradingScreen({ uid }: { uid: string }) {
     if (!accountName?.trim()) return
     const statusInput = window.prompt('Resultado: digite APROVADA ou REPROVADA', 'APROVADA')
     if (!statusInput) return
-    const status = statusInput.trim().toLowerCase().startsWith('a') ? 'passed' : statusInput.trim().toLowerCase().startsWith('r') ? 'failed' : null
+    const status: HistoricalEvaluation['status'] | null = statusInput.trim().toLowerCase().startsWith('a') ? 'passed' : statusInput.trim().toLowerCase().startsWith('r') ? 'failed' : null
     if (!status) { setMessage('Resultado inválido. Use APROVADA ou REPROVADA.'); return }
     const date = window.prompt('Data do resultado (AAAA-MM-DD):', new Date().toISOString().slice(0,10))
     if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T12:00:00`))) { setMessage('Data inválida. Use AAAA-MM-DD.'); return }
     const reason = status === 'failed' ? (window.prompt('Motivo da reprovação (opcional):', 'Atingiu o limite de perda máxima (DD geral)') || '') : ''
-    const record = { accountName:accountName.trim(), status, date, reason:reason.trim(), createdAt:Date.now() }
+    const record: Omit<HistoricalEvaluation, 'id'> = { accountName:accountName.trim(), status, date, reason:reason.trim(), createdAt:Date.now() }
     setSaving(true); setMessage('')
     try {
       const ref = await addDoc(collection(db, 'users', uid, 'tradingEvaluations'), record)
