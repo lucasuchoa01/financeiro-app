@@ -2302,6 +2302,42 @@ function TradingScreen({ uid }: { uid: string }) {
     return balance - effectiveStartBalance - deposits + withdrawals
   }
 
+  const editPayout = async (movement: TradingMovement) => {
+    const accountName = window.prompt('Mesa / conta do payout:', movement.accountName)
+    if (accountName === null) return
+    if (!accountName.trim()) { setMessage('Informe o nome da mesa / conta.'); return }
+    const amountInput = window.prompt('Valor do payout em USD:', String(movement.amount))
+    if (amountInput === null) return
+    const amount = tradingNumber(amountInput)
+    if (!Number.isFinite(amount) || amount <= 0) { setMessage('Informe um valor válido para o payout.'); return }
+    const date = window.prompt('Data do payout (AAAA-MM-DD):', movement.date)
+    if (date === null) return
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T12:00:00`))) { setMessage('Data inválida. Use AAAA-MM-DD.'); return }
+    const updated = { accountName:accountName.trim(), amount, date, month:date.slice(0,7) }
+    setSaving(true); setMessage('')
+    try {
+      await updateDoc(doc(db, 'users', uid, 'tradingMovements', movement.id), updated)
+      setMovements(prev => prev.map(m => m.id === movement.id ? { ...m, ...updated } : m).sort((a,b) => b.date.localeCompare(a.date)))
+      setMessage('Payout atualizado. Totais e comparativos foram recalculados.')
+    } catch (error) {
+      console.error('Erro ao editar payout:', error)
+      setMessage('Não foi possível editar o payout.')
+    } finally { setSaving(false) }
+  }
+
+  const deletePayout = async (movement: TradingMovement) => {
+    if (!window.confirm(`Excluir o payout de ${movement.accountName} no valor de ${tradingMoney(movement.amount)}?`)) return
+    setSaving(true); setMessage('')
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'tradingMovements', movement.id))
+      setMovements(prev => prev.filter(m => m.id !== movement.id))
+      setMessage('Payout excluído. Totais e comparativos foram recalculados.')
+    } catch (error) {
+      console.error('Erro ao excluir payout:', error)
+      setMessage('Não foi possível excluir o payout.')
+    } finally { setSaving(false) }
+  }
+
   const saveMovement = async (account: TradingAccount) => {
     const amount = tradingNumber(movementAmount)
     if (!amount || amount <= 0) { setMessage('Informe um valor válido para a movimentação.'); return }
@@ -2591,7 +2627,7 @@ function TradingScreen({ uid }: { uid: string }) {
 
       <div style={{ ...S.card, marginBottom:12, padding:14 }}>
         <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:8 }}><div style={{ fontSize:14, fontWeight:700 }}>Histórico de payouts</div><strong style={{ color:'#4E9EFF', fontSize:13 }}>{tradingMoney(totalPayouts)}</strong></div>
-        {payoutHistory.length ? payoutHistory.map(m => <div key={m.id} style={{ display:'flex', justifyContent:'space-between', gap:8, padding:'8px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}><div><div style={{ fontWeight:600 }}>{m.accountName}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{m.date.split('-').reverse().join('/')}</div></div><strong style={{ color:'#00E5A0', whiteSpace:'nowrap' }}>+{tradingMoney(m.amount)}</strong></div>) : <div style={{ ...S.muted, fontSize:10, marginTop:8 }}>Os payouts registrados aparecerão aqui.</div>}
+        {payoutHistory.length ? payoutHistory.map(m => <div key={m.id} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, padding:'8px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}><div style={{ minWidth:0, flex:1 }}><div style={{ fontWeight:600 }}>{m.accountName}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{m.date.split('-').reverse().join('/')}</div></div><div style={{ display:'flex', alignItems:'center', gap:7 }}><strong style={{ color:'#00E5A0', whiteSpace:'nowrap' }}>+{tradingMoney(m.amount)}</strong><button onClick={() => editPayout(m)} disabled={saving} title="Editar payout" style={{ ...S.btnGhost, width:'auto', marginTop:0, padding:'4px 7px', fontSize:9 }}>Editar</button><button onClick={() => deletePayout(m)} disabled={saving} title="Excluir payout" style={{ ...S.btnGhost, width:'auto', marginTop:0, padding:'4px 7px', fontSize:9, color:'#FF6B6B', borderColor:'rgba(255,107,107,0.35)' }}>Excluir</button></div></div>) : <div style={{ ...S.muted, fontSize:10, marginTop:8 }}>Os payouts registrados aparecerão aqui.</div>}
       </div>
 
       {accounts.filter(a => a.evaluationStatus !== 'failed').slice().sort((a,b) => (a.order ?? 0) - (b.order ?? 0)).map(account => {
