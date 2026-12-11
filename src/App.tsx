@@ -2148,6 +2148,9 @@ type TradingAccount = {
   monthlyResultUsd: number
   order?: number
   updatedAt?: number
+  evaluationStatus?: 'active' | 'passed' | 'failed'
+  evaluationOutcomeDate?: string
+  evaluationFailureReason?: string
 }
 
 type TradingMovement = {
@@ -2204,8 +2207,11 @@ const getEvaluationMetrics = (account: TradingAccount) => {
   const profit = (account.balanceUsd || 0) - start
   const progress = targetUsd > 0 ? Math.max(0, Math.min(100, profit / targetUsd * 100)) : 0
   const maxDdUsd = nominal * (account.maxOverallDrawdownPct ?? 10) / 100
-  const drawdownUsed = Math.max(0, start - (account.balanceUsd || 0))
-  return { nominal, targetPct, targetUsd, profit, progress, drawdownRemaining:Math.max(0, maxDdUsd - drawdownUsed) }
+  // DD restante é a distância entre o saldo atual e o piso de perda permitido.
+  // Ex.: saldo inicial 200k, DD 10% => piso 180k; saldo atual 208.916 => 28.916 restantes.
+  const minimumAllowedBalance = start - maxDdUsd
+  const drawdownRemaining = Math.max(0, (account.balanceUsd || 0) - minimumAllowedBalance)
+  return { nominal, targetPct, targetUsd, profit, progress, drawdownRemaining }
 }
 
 function TradingScreen({ uid }: { uid: string }) {
@@ -2330,7 +2336,7 @@ function TradingScreen({ uid }: { uid: string }) {
       monthlyResultUsd:evaluationResult, updatedAt:now, phase:'evaluation-archive'
     }
     const promoted: TradingAccount = {
-      ...account, stage:'Funded', balanceUsd:nominalSize,
+      ...account, stage:'Funded', evaluationStatus:'passed', evaluationOutcomeDate:new Date(now).toISOString().slice(0,10), balanceUsd:nominalSize,
       monthlyStartBalanceUsd:nominalSize, monthlyResultUsd:0, updatedAt:now
     }
     const fundedSnapshot: TradingSnapshot = {
@@ -2350,6 +2356,25 @@ function TradingScreen({ uid }: { uid: string }) {
     } catch (error) {
       console.error('Erro ao promover conta:', error)
       setMessage('Não foi possível promover a conta. Tente novamente.')
+    } finally { setSaving(false) }
+  }
+
+  const failEvaluation = async (account: TradingAccount) => {
+    if (account.kind !== 'prop' || account.stage === 'Funded' || account.evaluationStatus === 'failed') return
+    const defaultReason = 'Atingiu o limite de perda máxima (DD geral)'
+    const reason = window.prompt(`Motivo da reprovação de ${account.name}:`, defaultReason)
+    if (reason === null) return
+    const now = Date.now()
+    const failed: TradingAccount = { ...account, evaluationStatus:'failed', evaluationOutcomeDate:new Date(now).toISOString().slice(0,10), evaluationFailureReason:reason.trim() || defaultReason, updatedAt:now }
+    setSaving(true); setMessage('')
+    try {
+      await setDoc(doc(db, 'users', uid, 'tradingAccounts', account.key), failed)
+      setAccounts(prev => prev.map(a => a.key === account.key ? failed : a))
+      if (editingKey === account.key) { setEditingKey(null); setDraft(null) }
+      setMessage(`Avaliação de ${account.name} registrada como reprovada. O histórico e os payouts foram preservados.`)
+    } catch (error) {
+      console.error('Erro ao registrar reprovação:', error)
+      setMessage('Não foi possível registrar a reprovação.')
     } finally { setSaving(false) }
   }
 
@@ -2443,6 +2468,13 @@ function TradingScreen({ uid }: { uid: string }) {
   const payoutsForMonth = (selectedMonth: string) =>
     movements.filter(m => m.month === selectedMonth && m.type === 'payout').reduce((sum,m) => sum + m.amount, 0)
   const monthKeys = [...new Set([thisTradingMonth(), ...history.map(h => h.month), ...movements.filter(m => m.type === 'payout').map(m => m.month)])].sort((a,b) => b.localeCompare(a))
+  const evaluationHistory = accounts.filter(a => a.kind === 'prop' && (a.evaluationStatus === 'passed' || a.evaluationStatus === 'failed'))
+    .sort((a,b) => (b.evaluationOutcomeDate || '').localeCompare(a.evaluationOutcomeDate || ''))
+  const passedEvaluations = evaluationHistory.filter(a => a.evaluationStatus === 'passed').length
+  const failedEvaluations = evaluationHistory.filter(a => a.evaluationStatus === 'failed').length
+  const approvalRate = evaluationHistory.length ? passedEvaluations / evaluationHistory.length * 100 : 0
+  const payoutHistory = movements.filter(m => m.type === 'payout').sort((a,b) => b.date.localeCompare(a.date))
+  const totalPayouts = payoutHistory.reduce((sum,m) => sum + m.amount, 0)
 
   if (loading) return <LoadingScreen />
 
@@ -2489,7 +2521,25 @@ function TradingScreen({ uid }: { uid: string }) {
         </div>}
       </div>
 
-      {accounts.slice().sort((a,b) => (a.order ?? 0) - (b.order ?? 0)).map(account => {
+      <div style={{ ...S.card, marginBottom:12, padding:14 }}>
+        <div style={{ fontSize:14, fontWeight:700, marginBottom:9 }}>Histórico de avaliações</div>
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:7 }}>
+          <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Aprovação</div><div style={{ fontSize:17, fontWeight:700, color:'#00E5A0', marginTop:3 }}>{approvalRate.toFixed(0)}%</div></div>
+          <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Aprovadas</div><div style={{ fontSize:17, fontWeight:700, color:'#00E5A0', marginTop:3 }}>{passedEvaluations}</div></div>
+          <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Reprovadas</div><div style={{ fontSize:17, fontWeight:700, color:'#FF6B6B', marginTop:3 }}>{failedEvaluations}</div></div>
+        </div>
+        {evaluationHistory.length ? evaluationHistory.map(a => <div key={a.key} style={{ display:'flex', justifyContent:'space-between', gap:8, padding:'9px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}>
+          <div style={{ minWidth:0 }}><div style={{ fontWeight:600 }}>{a.name}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{a.evaluationOutcomeDate ? a.evaluationOutcomeDate.split('-').reverse().join('/') : 'Data não informada'}{a.evaluationFailureReason ? ` · ${a.evaluationFailureReason}` : ''}</div></div>
+          <strong style={{ color:a.evaluationStatus === 'passed' ? '#00E5A0' : '#FF6B6B', whiteSpace:'nowrap' }}>{a.evaluationStatus === 'passed' ? 'Aprovada' : 'Reprovada'}</strong>
+        </div>) : <div style={{ ...S.muted, fontSize:10 }}>As avaliações aprovadas ou reprovadas aparecerão aqui.</div>}
+      </div>
+
+      <div style={{ ...S.card, marginBottom:12, padding:14 }}>
+        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:8 }}><div style={{ fontSize:14, fontWeight:700 }}>Histórico de payouts</div><strong style={{ color:'#4E9EFF', fontSize:13 }}>{tradingMoney(totalPayouts)}</strong></div>
+        {payoutHistory.length ? payoutHistory.map(m => <div key={m.id} style={{ display:'flex', justifyContent:'space-between', gap:8, padding:'8px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}><div><div style={{ fontWeight:600 }}>{m.accountName}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{m.date.split('-').reverse().join('/')}</div></div><strong style={{ color:'#00E5A0', whiteSpace:'nowrap' }}>+{tradingMoney(m.amount)}</strong></div>) : <div style={{ ...S.muted, fontSize:10, marginTop:8 }}>Os payouts registrados aparecerão aqui.</div>}
+      </div>
+
+      {accounts.filter(a => a.evaluationStatus !== 'failed').slice().sort((a,b) => (a.order ?? 0) - (b.order ?? 0)).map(account => {
         const saved = history.find(h => h.accountKey === account.key && h.month === month)
         const shownAccount: TradingAccount = month === thisTradingMonth() ? account : saved ? { ...account, balanceUsd:saved.balanceUsd, monthlyStartBalanceUsd:saved.monthlyStartBalanceUsd, monthlyResultUsd:saved.monthlyResultUsd, updatedAt:saved.updatedAt } : { ...account, balanceUsd:0, monthlyStartBalanceUsd:0, monthlyResultUsd:0, updatedAt:undefined }
         const isEditing = editingKey === account.key && draft?.key === account.key
@@ -2542,6 +2592,7 @@ function TradingScreen({ uid }: { uid: string }) {
               </div>
             </div>}
             {account.kind === 'prop' && account.stage === 'Fase 2' && <button style={{ ...S.btn, width:'100%', marginTop:9, background:'#00A878' }} disabled={saving} onClick={() => promoteToFunded(account)}>{saving ? 'Processando...' : '✓ Promover para Funded'}</button>}
+            {account.kind === 'prop' && account.stage !== 'Funded' && account.evaluationStatus !== 'failed' && <button style={{ ...S.btnGhost, width:'100%', marginTop:8, color:'#FF8A8A', borderColor:'rgba(255,107,107,0.35)' }} disabled={saving} onClick={() => failEvaluation(account)}>Registrar perda / reprovação</button>}
             {movementsFor(account.key, month).length > 0 && <div style={{ marginTop:9, borderTop:'1px solid rgba(255,255,255,0.08)', paddingTop:7 }}>
               <div style={{ ...S.label, marginBottom:5 }}>Movimentações em {tradingMonth(month)}</div>
               {movementsFor(account.key, month).map(m => <div key={m.id} style={{ display:'flex', justifyContent:'space-between', fontSize:10, padding:'3px 0', color:'rgba(255,255,255,0.7)' }}>
