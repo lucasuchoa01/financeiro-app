@@ -2153,6 +2153,15 @@ type TradingAccount = {
   evaluationFailureReason?: string
 }
 
+type HistoricalEvaluation = {
+  id: string
+  accountName: string
+  status: 'passed' | 'failed'
+  date: string
+  reason?: string
+  createdAt: number
+}
+
 type TradingMovement = {
   id: string
   accountKey: string
@@ -2218,6 +2227,7 @@ function TradingScreen({ uid }: { uid: string }) {
   const [accounts, setAccounts] = useState<TradingAccount[]>([])
   const [history, setHistory] = useState<TradingSnapshot[]>([])
   const [movements, setMovements] = useState<TradingMovement[]>([])
+  const [historicalEvaluations, setHistoricalEvaluations] = useState<HistoricalEvaluation[]>([])
   const [movementAccountKey, setMovementAccountKey] = useState<string|null>(null)
   const [movementType, setMovementType] = useState<'deposit'|'withdrawal'|'payout'>('deposit')
   const [movementAmount, setMovementAmount] = useState('')
@@ -2236,14 +2246,16 @@ function TradingScreen({ uid }: { uid: string }) {
 
   const load = useCallback(async () => {
     try {
-      const [accountSnap, historySnap, movementSnap] = await Promise.all([
+      const [accountSnap, historySnap, movementSnap, evaluationSnap] = await Promise.all([
         getDocs(collection(db, 'users', uid, 'tradingAccounts')),
         getDocs(collection(db, 'users', uid, 'tradingHistory')),
         getDocs(collection(db, 'users', uid, 'tradingMovements')),
+        getDocs(collection(db, 'users', uid, 'tradingEvaluations')),
       ])
       setAccounts(accountSnap.docs.map((d, index) => ({ ...d.data(), key:d.id, order: typeof d.data().order === 'number' ? d.data().order : index } as TradingAccount)).sort((a,b) => (a.order ?? 0) - (b.order ?? 0)))
       setHistory(historySnap.docs.map(d => ({ ...d.data(), id:d.id } as TradingSnapshot)).sort((a,b) => b.month.localeCompare(a.month)))
       setMovements(movementSnap.docs.map(d => ({ ...d.data(), id:d.id } as TradingMovement)).sort((a,b) => b.date.localeCompare(a.date)))
+      setHistoricalEvaluations(evaluationSnap.docs.map(d => ({ ...d.data(), id:d.id } as HistoricalEvaluation)).sort((a,b) => b.date.localeCompare(a.date)))
     } catch (error) {
       console.error('Erro ao carregar dados de trading:', error)
       setMessage('Não foi possível carregar os dados. Verifique a conexão e as regras do Firebase.')
@@ -2359,6 +2371,47 @@ function TradingScreen({ uid }: { uid: string }) {
     } finally { setSaving(false) }
   }
 
+  const addHistoricalEvaluation = async () => {
+    const accountName = window.prompt('Nome da mesa / conta (ex.: FTMO 100k):')
+    if (!accountName?.trim()) return
+    const statusInput = window.prompt('Resultado: digite APROVADA ou REPROVADA', 'APROVADA')
+    if (!statusInput) return
+    const status = statusInput.trim().toLowerCase().startsWith('a') ? 'passed' : statusInput.trim().toLowerCase().startsWith('r') ? 'failed' : null
+    if (!status) { setMessage('Resultado inválido. Use APROVADA ou REPROVADA.'); return }
+    const date = window.prompt('Data do resultado (AAAA-MM-DD):', new Date().toISOString().slice(0,10))
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T12:00:00`))) { setMessage('Data inválida. Use AAAA-MM-DD.'); return }
+    const reason = status === 'failed' ? (window.prompt('Motivo da reprovação (opcional):', 'Atingiu o limite de perda máxima (DD geral)') || '') : ''
+    const record = { accountName:accountName.trim(), status, date, reason:reason.trim(), createdAt:Date.now() }
+    setSaving(true); setMessage('')
+    try {
+      const ref = await addDoc(collection(db, 'users', uid, 'tradingEvaluations'), record)
+      setHistoricalEvaluations(prev => [{ ...record, id:ref.id }, ...prev].sort((a,b) => b.date.localeCompare(a.date)))
+      setMessage('Avaliação antiga adicionada ao histórico.')
+    } catch (error) { console.error(error); setMessage('Não foi possível adicionar a avaliação antiga.') }
+    finally { setSaving(false) }
+  }
+
+  const editEvaluationDate = async (item: { id:string; date:string; accountName:string; source:'account'|'manual'; accountKey?:string }) => {
+    const nextDate = window.prompt(`Nova data do resultado de ${item.accountName} (AAAA-MM-DD):`, item.date || new Date().toISOString().slice(0,10))
+    if (!nextDate || nextDate === item.date) return
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate) || Number.isNaN(Date.parse(`${nextDate}T12:00:00`))) { setMessage('Data inválida. Use AAAA-MM-DD.'); return }
+    setSaving(true); setMessage('')
+    try {
+      if (item.source === 'account' && item.accountKey) {
+        const account = accounts.find(a => a.key === item.accountKey)
+        if (!account) return
+        const updated = { ...account, evaluationOutcomeDate:nextDate }
+        await setDoc(doc(db, 'users', uid, 'tradingAccounts', item.accountKey), updated)
+        setAccounts(prev => prev.map(a => a.key === item.accountKey ? updated : a))
+      } else {
+        await updateDoc(doc(db, 'users', uid, 'tradingEvaluations', item.id), { date:nextDate })
+        setHistoricalEvaluations(prev => prev.map(e => e.id === item.id ? { ...e, date:nextDate } : e).sort((a,b) => b.date.localeCompare(a.date)))
+      }
+      setMessage('Data da avaliação atualizada.')
+    } catch (error) { console.error(error); setMessage('Não foi possível atualizar a data.') }
+    finally { setSaving(false) }
+  }
+
   const failEvaluation = async (account: TradingAccount) => {
     if (account.kind !== 'prop' || account.stage === 'Funded' || account.evaluationStatus === 'failed') return
     const defaultReason = 'Atingiu o limite de perda máxima (DD geral)'
@@ -2468,10 +2521,12 @@ function TradingScreen({ uid }: { uid: string }) {
   const payoutsForMonth = (selectedMonth: string) =>
     movements.filter(m => m.month === selectedMonth && m.type === 'payout').reduce((sum,m) => sum + m.amount, 0)
   const monthKeys = [...new Set([thisTradingMonth(), ...history.map(h => h.month), ...movements.filter(m => m.type === 'payout').map(m => m.month)])].sort((a,b) => b.localeCompare(a))
-  const evaluationHistory = accounts.filter(a => a.kind === 'prop' && (a.evaluationStatus === 'passed' || a.evaluationStatus === 'failed'))
-    .sort((a,b) => (b.evaluationOutcomeDate || '').localeCompare(a.evaluationOutcomeDate || ''))
-  const passedEvaluations = evaluationHistory.filter(a => a.evaluationStatus === 'passed').length
-  const failedEvaluations = evaluationHistory.filter(a => a.evaluationStatus === 'failed').length
+  const evaluationHistory = [
+    ...accounts.filter(a => a.kind === 'prop' && (a.evaluationStatus === 'passed' || a.evaluationStatus === 'failed')).map(a => ({ id:a.key, accountName:a.name, status:a.evaluationStatus as 'passed'|'failed', date:a.evaluationOutcomeDate || '', reason:a.evaluationFailureReason || '', source:'account' as const, accountKey:a.key })),
+    ...historicalEvaluations.map(e => ({ id:e.id, accountName:e.accountName, status:e.status, date:e.date, reason:e.reason || '', source:'manual' as const }))
+  ].sort((a,b) => b.date.localeCompare(a.date))
+  const passedEvaluations = evaluationHistory.filter(a => a.status === 'passed').length
+  const failedEvaluations = evaluationHistory.filter(a => a.status === 'failed').length
   const approvalRate = evaluationHistory.length ? passedEvaluations / evaluationHistory.length * 100 : 0
   const payoutHistory = movements.filter(m => m.type === 'payout').sort((a,b) => b.date.localeCompare(a.date))
   const totalPayouts = payoutHistory.reduce((sum,m) => sum + m.amount, 0)
@@ -2522,16 +2577,16 @@ function TradingScreen({ uid }: { uid: string }) {
       </div>
 
       <div style={{ ...S.card, marginBottom:12, padding:14 }}>
-        <div style={{ fontSize:14, fontWeight:700, marginBottom:9 }}>Histórico de avaliações</div>
+        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, marginBottom:9 }}><div style={{ fontSize:14, fontWeight:700 }}>Histórico de avaliações</div><button onClick={addHistoricalEvaluation} disabled={saving} style={{ ...S.btnGhost, width:'auto', marginTop:0, padding:'7px 10px', fontSize:10, color:'#4E9EFF', borderColor:'rgba(78,158,255,0.35)' }}>+ Adicionar antiga</button></div>
         <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:7 }}>
           <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Aprovação</div><div style={{ fontSize:17, fontWeight:700, color:'#00E5A0', marginTop:3 }}>{approvalRate.toFixed(0)}%</div></div>
           <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Aprovadas</div><div style={{ fontSize:17, fontWeight:700, color:'#00E5A0', marginTop:3 }}>{passedEvaluations}</div></div>
           <div style={{ background:'#1C1D25', borderRadius:8, padding:8 }}><div style={S.muted}>Reprovadas</div><div style={{ fontSize:17, fontWeight:700, color:'#FF6B6B', marginTop:3 }}>{failedEvaluations}</div></div>
         </div>
-        {evaluationHistory.length ? evaluationHistory.map(a => <div key={a.key} style={{ display:'flex', justifyContent:'space-between', gap:8, padding:'9px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}>
-          <div style={{ minWidth:0 }}><div style={{ fontWeight:600 }}>{a.name}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{a.evaluationOutcomeDate ? a.evaluationOutcomeDate.split('-').reverse().join('/') : 'Data não informada'}{a.evaluationFailureReason ? ` · ${a.evaluationFailureReason}` : ''}</div></div>
-          <strong style={{ color:a.evaluationStatus === 'passed' ? '#00E5A0' : '#FF6B6B', whiteSpace:'nowrap' }}>{a.evaluationStatus === 'passed' ? 'Aprovada' : 'Reprovada'}</strong>
-        </div>) : <div style={{ ...S.muted, fontSize:10 }}>As avaliações aprovadas ou reprovadas aparecerão aqui.</div>}
+        {evaluationHistory.length ? evaluationHistory.map(a => <div key={`${a.source}_${a.id}`} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', gap:8, padding:'9px 0', borderBottom:'1px solid rgba(255,255,255,0.06)', fontSize:11 }}>
+          <div style={{ minWidth:0, flex:1 }}><div style={{ fontWeight:600 }}>{a.accountName}</div><div style={{ ...S.muted, fontSize:9, marginTop:3 }}>{a.date ? a.date.split('-').reverse().join('/') : 'Data não informada'}{a.reason ? ` · ${a.reason}` : ''}</div></div>
+          <div style={{ display:'flex', flexDirection:'column', alignItems:'flex-end', gap:5 }}><strong style={{ color:a.status === 'passed' ? '#00E5A0' : '#FF6B6B', whiteSpace:'nowrap' }}>{a.status === 'passed' ? 'Aprovada' : 'Reprovada'}</strong><button onClick={() => editEvaluationDate(a)} disabled={saving} style={{ ...S.btnGhost, width:'auto', marginTop:0, padding:'4px 7px', fontSize:9 }}>Editar data</button></div>
+        </div>) : <div style={{ ...S.muted, fontSize:10 }}>As avaliações aprovadas ou reprovadas aparecerão aqui. Use “Adicionar antiga” para reconstruir seu histórico.</div>}
       </div>
 
       <div style={{ ...S.card, marginBottom:12, padding:14 }}>
